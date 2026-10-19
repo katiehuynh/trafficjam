@@ -5,6 +5,7 @@ architecture is easy to follow in a code review.
 """
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 
 
@@ -41,6 +42,9 @@ TIERS: dict[str, TenantTier] = {
 class Settings:
     host: str = "127.0.0.1"
     port: int = 8000
+    admin_api_key: str | None = field(
+        default_factory=lambda: os.getenv("GATEWAY_ADMIN_API_KEY") or None
+    )
 
     # Admission control
     max_queue: int = 500  # beyond this we shed load with 429
