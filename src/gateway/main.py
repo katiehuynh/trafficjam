@@ -10,10 +10,11 @@ production this would be a signed JWT / API gateway integration).
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, StreamingResponse
 
 from .config import Settings
@@ -40,6 +41,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if tenant is None:
             raise HTTPException(status_code=401, detail="missing or invalid X-API-Key")
         return tenant
+
+    def require_admin(
+        x_admin_api_key: str | None = Header(default=None, alias="X-Admin-API-Key"),
+    ) -> None:
+        if service.settings.admin_api_key is None:
+            raise HTTPException(status_code=404, detail="admin endpoints are disabled")
+        if x_admin_api_key is None or not hmac.compare_digest(
+            x_admin_api_key.encode(), service.settings.admin_api_key.encode()
+        ):
+            raise HTTPException(status_code=401, detail="missing or invalid X-Admin-API-Key")
 
     # -- inference ------------------------------------------------------
     @app.post("/v1/generate", response_model=GenerateResponse,
@@ -94,33 +105,33 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "dashboard": "/dashboard", "metrics": "/metrics", "stats": "/api/stats"}
 
     # -- admin ----------------------------------------------------------
-    @app.get("/admin/tenants")
+    @app.get("/admin/tenants", dependencies=[Depends(require_admin)])
     async def tenants():
         return [{"id": t.id, "name": t.name, "tier": t.tier.name,
                  "active": t.active, "requests_ok": t.requests_ok,
                  "requests_rejected": t.requests_rejected} for t in service.tenants.all()]
 
-    @app.get("/admin/billing")
+    @app.get("/admin/billing", dependencies=[Depends(require_admin)])
     async def billing():
         return [{"tenant_id": t.id, "tier": t.tier.name,
                  "prompt_tokens": t.prompt_tokens, "completion_tokens": t.completion_tokens,
                  "cost_usd": round(t.cost_usd, 4)} for t in service.tenants.all()]
 
-    @app.post("/admin/chaos/kill")
+    @app.post("/admin/chaos/kill", dependencies=[Depends(require_admin)])
     async def chaos_kill(req: ChaosKillRequest):
         if req.profile is not None and req.profile not in service.settings.profiles:
             raise HTTPException(status_code=400, detail="unknown profile")
         killed = service.pool.kill(req.count, req.profile)
         return {"killed": killed}
 
-    @app.post("/admin/scale")
+    @app.post("/admin/scale", dependencies=[Depends(require_admin)])
     async def scale(req: ScaleRequest):
         if req.profile not in service.settings.profiles:
             raise HTTPException(status_code=400, detail="unknown profile")
         service.pool.set_size(req.profile, req.count)
         return {"profile": req.profile, "target": req.count}
 
-    @app.post("/admin/autoscale")
+    @app.post("/admin/autoscale", dependencies=[Depends(require_admin)])
     async def autoscale(body: dict):
         enabled = bool(body.get("enabled", True))
         service.autoscaler.enabled = enabled
