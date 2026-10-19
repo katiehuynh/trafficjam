@@ -82,6 +82,23 @@ def test_preemption_evicts_lower_priority_batch():
     asyncio.run(go())
 
 
+def test_dispatch_preemption_does_not_leave_urgent_request_queued():
+    async def go():
+        w = StubWorker("large-0", max_batch=1)
+        s, _ = _sched([w])
+        low_priority = await _mk(2)
+        urgent = await _mk(0)
+        w.assign(low_priority)
+        s.enqueue(urgent)
+
+        s._dispatch()
+
+        assert w.batch == [urgent]
+        assert s.total_queued() == 1
+        assert s.queues[2][0] is low_priority
+    asyncio.run(go())
+
+
 def test_no_preemption_against_equal_or_higher_priority():
     async def go():
         w = StubWorker("large-0", max_batch=2)

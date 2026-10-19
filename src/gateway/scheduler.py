@@ -161,9 +161,9 @@ class Scheduler:
                     break
                 worker = self._pick_worker(profile)
                 if worker is None:
-                    self._requeue_front_quiet(req)
                     if self.settings.preemption_enabled and self._try_preempt(req, profile):
                         continue
+                    self._requeue_front_quiet(req)
                     break
                 worker.assign(req)
                 self.metrics.inc("requests_dispatched")
