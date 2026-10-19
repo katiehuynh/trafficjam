@@ -1,3 +1,13 @@
+---
+title: Trafficjam Inference Gateway
+emoji: 🚦
+colorFrom: blue
+colorTo: green
+sdk: docker
+app_port: 7860
+pinned: false
+---
+
 # Inference Gateway
 
 A **multi-tenant LLM inference gateway**: the serving layer that sits in front of GPU
@@ -48,9 +58,14 @@ Deep dive: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 ```bash
 python3 -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
+export GATEWAY_ADMIN_API_KEY="replace-with-a-private-local-admin-key"
 uvicorn gateway.main:app --port 8000
 # dashboard → http://127.0.0.1:8000/dashboard
 ```
+
+Admin routes are disabled unless `GATEWAY_ADMIN_API_KEY` is configured. Send
+that value in the `X-Admin-API-Key` header when calling `/admin/*`. Never use a
+publicly shared demo tenant key as the admin key.
 
 ```bash
 # a request (demo keys: sk-acme-enterprise-001 / sk-globex-pro-002 / sk-initech-free-003)
@@ -60,8 +75,22 @@ curl -X POST localhost:8000/v1/generate -H "X-API-Key: sk-acme-enterprise-001" \
 ```
 
 ```bash
-pytest -q   # 20 tests: scheduler, tenancy, metrics, API
+pytest -q   # scheduler, tenancy, metrics, and API tests
 ```
+
+## Free hosted demo
+
+This repository is configured for a free Docker-based Hugging Face Space. Create
+a new Space with the Docker SDK and link or upload this repository; the Space
+uses the root `Dockerfile` and serves the app on port `7860`. The simulated
+workers need no GPU.
+
+In the Space settings, add `GATEWAY_ADMIN_API_KEY` as a **secret** only if you
+need the admin endpoints. Without it, all `/admin/*` routes are disabled. Do
+not put this secret in the repository or in a public variable. The public demo
+tenant keys below are intentionally demo credentials and are not admin keys.
+Free Spaces may sleep when idle and have limited CPU/RAM, so treat this as a
+portfolio/demo deployment rather than production hosting.
 
 ## Demo scenarios (all verified live)
 
