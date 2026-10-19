@@ -41,8 +41,9 @@ control every 2s), `metrics.history_loop` (1s snapshots for charts),
   immediately (workers wake the scheduler on every completion).
 - **Preemption** (vLLM-style): if a high-priority request finds no free
   slot, the scheduler evicts the least-important batch whose requests are
-  *all* lower priority. Evicted requests requeue at the head and recompute;
-  `preemptions` is counted per request and globally.
+  *all* lower priority, then assigns the urgent request directly. Evicted
+  requests requeue at the head and recompute; `preemptions` is counted per
+  request and globally.
 - **Degradation**: a `large`-model request waiting longer than
   `fallback_after_s` is flipped to `small` (when `allow_fallback`), trading
   quality for latency instead of timing out.
