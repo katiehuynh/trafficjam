@@ -3,6 +3,9 @@
 Usage:
     python scripts/load_gen.py --duration 60 --rps 8 --chaos-at 30
 
+--chaos-at calls an admin endpoint, so the server needs GATEWAY_ADMIN_API_KEY
+set; this script sends the same value from --admin-key or that env variable.
+
 Open http://127.0.0.1:8000/dashboard in another tab while it runs.
 """
 from __future__ import annotations
@@ -10,6 +13,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import random
 import time
 
@@ -96,7 +100,11 @@ async def main() -> None:
     ap.add_argument("--concurrency", type=int, default=4, help="parallel worker tasks")
     ap.add_argument("--stream-ratio", type=float, default=0.3)
     ap.add_argument("--chaos-at", type=float, default=0, help="second at which to kill a worker (0=off)")
+    ap.add_argument("--admin-key", default=os.getenv("GATEWAY_ADMIN_API_KEY"),
+                    help="admin key for --chaos-at (default: $GATEWAY_ADMIN_API_KEY)")
     args = ap.parse_args()
+    if args.chaos_at > 0 and not args.admin_key:
+        ap.error("--chaos-at needs --admin-key or GATEWAY_ADMIN_API_KEY")
 
     results = {"ok": 0, "ttft": [], "e2e": [], "errors": [], "throttled": [],
                "by_tenant": {t: 0 for t in TENANTS}}
@@ -107,8 +115,9 @@ async def main() -> None:
                  for _ in range(args.concurrency)]
         if args.chaos_at > 0:
             await asyncio.sleep(args.chaos_at)
-            r = await client.post(f"{args.base}/admin/chaos/kill", json={"count": 1})
-            print(f"--- chaos: killed workers -> {r.json()}")
+            r = await client.post(f"{args.base}/admin/chaos/kill", json={"count": 1},
+                                  headers={"X-Admin-API-Key": args.admin_key})
+            print(f"--- chaos: {r.status_code} {r.json()}")
         await asyncio.gather(*tasks)
         stats = (await client.get(f"{args.base}/api/stats")).json()
 
