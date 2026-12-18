@@ -10,7 +10,7 @@ from gateway.metrics import BUCKETS_MS, Metrics
 from gateway.models import GenerateRequest
 from gateway.service import GatewayService
 
-ALLOWED_LABEL_NAMES = {"tenant", "priority", "le"}
+ALLOWED_LABEL_NAMES = {"tenant", "priority", "status", "le"}
 LABEL_RE = re.compile(r'(\w+)="((?:[^"\\]|\\.)*)"')
 
 
