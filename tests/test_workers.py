@@ -6,8 +6,8 @@ so a request finishes in a few milliseconds.
 import asyncio
 
 import pytest
-from conftest import fast_settings, make_request, make_tenant
 
+from conftest import fast_settings, make_request, make_tenant
 from gateway.metrics import Metrics
 from gateway.scheduler import Scheduler
 from gateway.workers import CompletedRequest, GPUWorker, WorkerPool, next_token
@@ -23,7 +23,7 @@ def _pool(**settings_kw):
     return pool, scheduler, metrics
 
 
-async def _wait_until(cond, timeout=2.0):
+async def _wait_until(cond, timeout=2.0):  # noqa: ASYNC109
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
     while not cond():

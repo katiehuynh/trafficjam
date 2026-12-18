@@ -44,7 +44,13 @@ class Autoscaler:
         wait = self.scheduler.oldest_wait_s(profile)
 
         if wait > self.settings.scale_up_queue_wait_s and len(active) < max_w:
-            self.pool.add_worker(profile)
+            # Cheapest capacity first: un-drain a worker that is still warm.
+            draining = [w for w in self.pool.workers_of(profile) if w.draining]
+            if draining:
+                draining[0].draining = False
+                self.scheduler.wakeup()
+            else:
+                self.pool.add_worker(profile)
             self._last_scale[profile] = now
             self.metrics.event(f"autoscale UP: +1 {profile} worker (head-of-line wait {wait:.1f}s)")
         elif (
