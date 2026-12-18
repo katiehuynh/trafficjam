@@ -1,0 +1,35 @@
+# Turns on GitHub's native auto-merge for pull requests labeled `automerge`.
+#
+# Claude adds the label to the PRs it opens; add it by hand to any other PR.
+# GitHub then squash-merges the PR only once branch protection on `main` is
+# satisfied: the "Python unit tests" check passes and a reviewer approves.
+# Removing the label turns auto-merge back off.
+#
+# Needs: Settings -> General -> "Allow auto-merge", and a branch protection
+# rule on `main` requiring the "Python unit tests" check and 1 approval.
+name: Auto-merge
+
+on:
+  pull_request:
+    types: [opened, labeled, unlabeled, reopened, ready_for_review]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  auto-merge:
+    if: github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    steps:
+      - name: Enable or disable auto-merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          HAS_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'automerge') }}
+        run: |
+          if [ "$HAS_LABEL" = "true" ]; then
+            gh pr merge "$PR_URL" --auto --squash --delete-branch
+          else
+            gh pr merge "$PR_URL" --disable-auto || true
+          fi

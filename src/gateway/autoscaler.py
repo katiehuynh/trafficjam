@@ -23,7 +23,10 @@ class Autoscaler:
         self.scheduler = scheduler
         self.pool = pool
         self.metrics = metrics
-        self._last_scale: dict[str, float] = {"large": 0.0, "small": 0.0}
+        # -inf = "never scaled". Not 0.0: time.monotonic() counts from boot, so
+        # on a freshly booted machine (e.g. a CI runner) 0.0 looks like "just
+        # scaled" and the first cooldown window would block all scaling.
+        self._last_scale: dict[str, float] = {"large": float("-inf"), "small": float("-inf")}
         self.enabled = True
 
     async def run(self) -> None:
@@ -44,7 +47,13 @@ class Autoscaler:
         wait = self.scheduler.oldest_wait_s(profile)
 
         if wait > self.settings.scale_up_queue_wait_s and len(active) < max_w:
-            self.pool.add_worker(profile)
+            # Cheapest capacity first: un-drain a worker that is still warm.
+            draining = [w for w in self.pool.workers_of(profile) if w.draining]
+            if draining:
+                draining[0].draining = False
+                self.scheduler.wakeup()
+            else:
+                self.pool.add_worker(profile)
             self._last_scale[profile] = now
             self.metrics.event(f"autoscale UP: +1 {profile} worker (head-of-line wait {wait:.1f}s)")
         elif (
