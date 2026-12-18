@@ -64,6 +64,10 @@ class Settings:
     fallback_after_s: float = 8.0  # waiting this long -> spill to small model
     request_timeout_s: float = 120.0
     preemption_enabled: bool = True
+    max_preemptions: int = 3  # a request evicted this often becomes un-evictable (anti-thrash)
+    aging_interval_s: float = 30.0  # every interval waited promotes a request one priority class (0 = off)
+    worker_stall_timeout_s: float = 30.0  # busy worker making no progress this long is killed
+    shutdown_drain_s: float = 20.0  # SIGTERM: wait this long for in-flight work before killing workers
 
     # SLOs (the product contract the dashboard holds us to)
     slo_ttft_p99_ms: float = 4000.0

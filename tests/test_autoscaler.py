@@ -8,7 +8,6 @@ import asyncio
 import time
 
 from conftest import fast_settings, make_request
-
 from gateway.autoscaler import Autoscaler
 from gateway.metrics import Metrics
 from gateway.scheduler import Scheduler
