@@ -50,6 +50,7 @@ class GatewayService:
         self.pool = WorkerPool(self.settings, self.metrics, self.scheduler)
         self.autoscaler = Autoscaler(self.settings, self.scheduler, self.pool, self.metrics)
         self._tasks: list[asyncio.Task] = []
+        self.draining = False
 
     # -- lifecycle ------------------------------------------------------
     async def start(self) -> None:
@@ -66,13 +67,33 @@ class GatewayService:
         self.metrics.event("gateway started")
 
     async def stop(self) -> None:
+        """Graceful shutdown: refuse new work, let in-flight requests finish
+        (bounded by `shutdown_drain_s`), then fail whatever is left."""
+        self.draining = True
+        self.metrics.event("shutdown: draining in-flight requests")
+        deadline = time.monotonic() + self.settings.shutdown_drain_s
+        while time.monotonic() < deadline and (  # noqa: ASYNC110 - condition spans many objects
+            self.scheduler.total_queued() or any(w.batch for w in self.pool.workers)
+        ):
+            await asyncio.sleep(0.05)
         for w in list(self.pool.workers):
             w.kill()
+        await asyncio.sleep(0)  # let killed workers hand their batches back
+        for q in self.scheduler.queues.values():
+            for r in list(q):
+                q.remove(r)
+                if not r.done.done():
+                    r.done.set_exception(RuntimeError("gateway shutting down"))
+                    r.done.exception()  # mark retrieved; awaiting handlers still receive it
+                if r.stream:
+                    r.token_queue.put_nowait(None)
         for t in self._tasks:
             t.cancel()
 
     # -- admission + dispatch -------------------------------------------
     async def submit(self, tenant: Tenant, req: GenerateRequest) -> QueuedRequest:
+        if self.draining:
+            raise QueueFull("server is shutting down")
         priority = req.priority if req.priority is not None else tenant.tier.default_priority
         priority = max(0, min(2, priority))
         prompt_tokens = max(1, len(req.prompt) // 4)
@@ -86,11 +107,13 @@ class GatewayService:
 
         if tenant.active >= tenant.tier.max_concurrency:
             tenant.requests_rejected += 1
+            tenant.refund_rate_limit(est_tokens)
             self.metrics.inc("rate_limited")
             raise ConcurrencyExceeded(f"tenant '{tenant.id}' at concurrency cap ({tenant.tier.max_concurrency})")
 
         if self.scheduler.total_queued() >= self.settings.max_queue:
             tenant.requests_rejected += 1
+            tenant.refund_rate_limit(est_tokens)
             self.metrics.inc("requests_shed")
             self.metrics.event(f"load shed: queue full ({self.settings.max_queue}), rejecting {tenant.id}")
             raise QueueFull("server overloaded, retry shortly")
@@ -116,11 +139,29 @@ class GatewayService:
         return qreq
 
     def release(self, qreq: QueuedRequest) -> None:
+        """Return the tenant's concurrency slot. Idempotent: the API layer may
+        call it from several exit paths (finally, background task)."""
+        if qreq.released:
+            return
+        qreq.released = True
         qreq.tenant.active = max(0, qreq.tenant.active - 1)
 
     def cancel(self, qreq: QueuedRequest) -> None:
-        """Client went away: stop generating for this request."""
+        """Client went away: stop generating for this request and free its
+        slot now, whether it is still queued or already running in a batch."""
         qreq.cancelled = True
+        for w in self.pool.workers:
+            if qreq in w.batch:  # running: free the batch slot now, bill what was generated
+                w.evict([qreq])
+                w.bill_partial(qreq)
+                if not qreq.done.done():
+                    qreq.done.cancel()
+        if self.scheduler.remove(qreq):  # still queued: nothing was spent on it
+            self.metrics.inc("requests_cancelled")
+            if not qreq.done.done():
+                qreq.done.cancel()
+        self.release(qreq)
+        self.scheduler.wakeup()
 
     def _least_loaded_profile(self) -> str:
         def load(profile: str) -> float:

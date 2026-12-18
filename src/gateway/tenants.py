@@ -32,6 +32,10 @@ class TokenBucket:
             return True
         return False
 
+    def refund(self, n: float = 1.0) -> None:
+        """Give back quota taken for a request that was then rejected."""
+        self._tokens = min(self.capacity, self._tokens + n)
+
 
 @dataclass
 class Tenant:
@@ -58,8 +62,14 @@ class Tenant:
         if not self.req_bucket.take(1):
             return "requests_per_min"
         if not self.token_bucket.take(est_tokens):
+            self.req_bucket.refund(1)  # all-or-nothing: a rejected request costs nothing
             return "tokens_per_min"
         return None
+
+    def refund_rate_limit(self, est_tokens: int) -> None:
+        """Undo a successful check_rate_limit (rejected later by admission control)."""
+        self.req_bucket.refund(1)
+        self.token_bucket.refund(est_tokens)
 
     def record_usage(self, prompt_tokens: int, completion_tokens: int, price_per_1k: float) -> None:
         total = prompt_tokens + completion_tokens

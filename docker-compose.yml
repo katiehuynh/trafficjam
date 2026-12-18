@@ -1,0 +1,21 @@
+services:
+  gateway:
+    build: .
+    image: trafficjam:local
+    ports:
+      - "7860:7860"
+    environment:
+      # Unset = admin endpoints disabled. Set it to try /admin/* locally.
+      GATEWAY_ADMIN_API_KEY: ${GATEWAY_ADMIN_API_KEY:-}
+    # Give uvicorn's 25s graceful shutdown room to drain streams before SIGKILL.
+    stop_grace_period: 35s
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:7860/health', timeout=2)"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
