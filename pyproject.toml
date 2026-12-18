@@ -11,7 +11,13 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0"]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.23",
+    "pytest-cov>=5.0",
+    "ruff>=0.5",
+    "mypy>=1.10",
+]
 
 [build-system]
 requires = ["setuptools>=61"]
@@ -23,3 +29,29 @@ where = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]  # import `gateway` even without `pip install -e .`
+asyncio_mode = "auto"  # `async def test_*` run on an event loop; asyncio.run-style tests still work
+markers = ["slow: load/soak tests that take several seconds"]
+
+[tool.coverage.run]
+source = ["src/gateway"]
+branch = true
+
+[tool.coverage.report]
+fail_under = 85
+show_missing = true
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "ASYNC", "UP"]
+ignore = ["E501", "E701", "E702", "UP037"]
+
+[tool.mypy]
+python_version = "3.11"
+files = ["src/gateway"]
+ignore_missing_imports = true
+warn_unused_ignores = true
+check_untyped_defs = true

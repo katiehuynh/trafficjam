@@ -6,7 +6,6 @@ tokens: they only check queueing and placement decisions.
 import asyncio
 
 from conftest import StubWorker, make_request
-
 from gateway.config import Settings
 from gateway.metrics import Metrics
 from gateway.scheduler import Scheduler

@@ -8,8 +8,8 @@ Admission control runs three checks, in order, before a request is queued:
 import asyncio
 
 import pytest
-from conftest import fast_settings
 
+from conftest import fast_settings
 from gateway.config import TenantTier
 from gateway.models import GenerateRequest
 from gateway.service import ConcurrencyExceeded, GatewayService, QueueFull, RateLimited
@@ -201,10 +201,6 @@ def test_end_to_end_chaos_kill_recovers_transparently():
     asyncio.run(go())
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "Known bug: when a streaming request is requeued (worker death or "
-    "preemption), it restarts from token 0, and the tokens it already sent "
-    "are sent to the client a second time."))
 def test_streaming_request_is_not_duplicated_after_requeue():
     async def go():
         svc, tenant = _service(min_workers_large=1, min_workers_small=0)

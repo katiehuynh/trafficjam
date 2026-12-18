@@ -93,4 +93,15 @@ def fast_profiles(max_batch: int = 4) -> dict[str, ModelProfile]:
 def fast_settings(**overrides) -> Settings:
     overrides.setdefault("profiles", fast_profiles())
     overrides.setdefault("admin_api_key", None)
+    overrides.setdefault("shutdown_drain_s", 0.0)  # tests never wait on a drain
     return Settings(**overrides)
+
+
+async def wait_until(cond, timeout_s: float = 2.0, msg: str = "condition not met in time") -> None:
+    """Poll `cond()` on the running loop until truthy, or fail after `timeout_s`."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout_s
+    while not cond():
+        if loop.time() > deadline:
+            raise AssertionError(msg)
+        await asyncio.sleep(0.002)

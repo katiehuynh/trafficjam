@@ -16,11 +16,12 @@ from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, StreamingResponse
+from starlette.background import BackgroundTask
 
 from .config import Settings
 from .dashboard import dashboard_html
 from .models import ChaosKillRequest, ErrorResponse, GenerateRequest, GenerateResponse, ScaleRequest
-from .service import ConcurrencyExceeded, GatewayError, GatewayService, QueueFull, RateLimited
+from .service import ConcurrencyExceeded, GatewayService, QueueFull, RateLimited
 from .workers import CompletedRequest
 
 
@@ -63,20 +64,27 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             qreq = await service.submit(tenant, req)
         except (RateLimited, ConcurrencyExceeded, QueueFull) as e:
             raise HTTPException(status_code=e.status_code, detail=e.detail,
-                                headers={"Retry-After": "2"})
+                                headers={"Retry-After": "2"}) from None
         if req.stream:
-            return StreamingResponse(_stream_tokens(service, qreq), media_type="text/event-stream")
+            # The background task runs even if the generator never started
+            # (client vanished before the first byte); release() is idempotent.
+            return StreamingResponse(
+                _stream_tokens(service, qreq), media_type="text/event-stream",
+                background=BackgroundTask(_finalize, service, qreq))
         try:
             result: CompletedRequest = await asyncio.wait_for(
                 qreq.done, timeout=service.settings.request_timeout_s + 10)
-        except asyncio.TimeoutError:
-            raise HTTPException(status_code=504, detail="request timed out")
         except asyncio.CancelledError:
-            raise HTTPException(status_code=499, detail="client closed request")
-        except TimeoutError as e:
-            raise HTTPException(status_code=504, detail=str(e))
+            # Client disconnected (or the server is stopping): free the GPU
+            # slot and bill partial work, then let the cancellation propagate.
+            # Swallowing it would leave the request generating for nobody.
+            service.cancel(qreq)
+            raise
+        except TimeoutError as e:  # gateway timeout, or expired while queued
+            service.cancel(qreq)
+            raise HTTPException(status_code=504, detail=str(e) or "request timed out") from None
         except Exception as e:  # noqa: BLE001 - translate worker failures to 502
-            raise HTTPException(status_code=502, detail=f"inference failed: {e}")
+            raise HTTPException(status_code=502, detail=f"inference failed: {e}") from e
         finally:
             service.release(qreq)
         return _to_response(result)
@@ -146,14 +154,32 @@ async def _stream_tokens(service: GatewayService, qreq):
     waiter = asyncio.ensure_future(_await_done(service, qreq))
     try:
         while True:
-            tok = await qreq.token_queue.get()
+            # Wait for a token OR for the request to fail/expire, so an error
+            # that never produces the end-of-stream sentinel cannot hang us.
+            getter = asyncio.ensure_future(qreq.token_queue.get())
+            await asyncio.wait({getter, waiter}, return_when=asyncio.FIRST_COMPLETED)
+            if not getter.done():
+                getter.cancel()
+                if qreq.token_queue.empty():
+                    break  # request ended without a sentinel
+                continue
+            tok = getter.result()
             if tok is None:
                 break
             yield f"data: {json.dumps({'id': qreq.id, 'token': tok})}\n\n"
+        while not qreq.token_queue.empty():  # flush tokens racing the finish
+            tok = qreq.token_queue.get_nowait()
+            if tok is not None:
+                yield f"data: {json.dumps({'id': qreq.id, 'token': tok})}\n\n"
         try:
             await waiter  # surface any terminal error before [DONE]
         except HTTPException as e:
             yield f"data: {json.dumps({'error': e.detail})}\n\n"
+            return
+        except asyncio.CancelledError:
+            if not waiter.cancelled():
+                raise
+            yield f"data: {json.dumps({'error': 'request cancelled'})}\n\n"
             return
         yield "data: [DONE]\n\n"
     except (asyncio.CancelledError, GeneratorExit):
@@ -164,11 +190,20 @@ async def _stream_tokens(service: GatewayService, qreq):
         service.release(qreq)
 
 
+async def _finalize(service: GatewayService, qreq) -> None:
+    """Runs after the response ends, however it ended."""
+    if not qreq.done.done():
+        service.cancel(qreq)  # response gone but generation still running
+    service.release(qreq)
+
+
 async def _await_done(service: GatewayService, qreq):
     try:
         return await asyncio.wait_for(qreq.done, timeout=service.settings.request_timeout_s + 10)
     except TimeoutError as e:
-        raise HTTPException(status_code=504, detail=str(e))
+        raise HTTPException(status_code=504, detail=str(e)) from None
+    except RuntimeError as e:  # e.g. gateway shutting down
+        raise HTTPException(status_code=503, detail=str(e)) from None
 
 
 def _to_response(r: CompletedRequest) -> GenerateResponse:
