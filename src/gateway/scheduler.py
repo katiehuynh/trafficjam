@@ -152,8 +152,11 @@ class Scheduler:
             self.metrics.gauges["queue_depth"] = self.total_queued()
             # Time-based work (expiry, fallback, aging) must still run when no
             # event arrives, e.g. when every worker is busy or stalled.
+            # asyncio.timeout, not wait_for: on Python 3.11 wait_for wraps the
+            # coroutine in a new Task on every pass of this loop.
             try:
-                await asyncio.wait_for(self._wakeup.wait(), timeout=self.TICK_S)
+                async with asyncio.timeout(self.TICK_S):
+                    await self._wakeup.wait()
             except TimeoutError:
                 pass
 
