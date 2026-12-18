@@ -18,8 +18,9 @@ from __future__ import annotations
 import asyncio
 import time
 from collections import deque
-from dataclasses import dataclass, field
-from typing import Callable, Protocol
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from typing import Protocol
 
 from .config import Settings
 from .metrics import Metrics
@@ -49,6 +50,16 @@ class QueuedRequest:
     preemptions: int = 0
     fell_back: bool = False
     cancelled: bool = False
+    # Tokens already pushed to the SSE queue. Survives requeue so a resumed
+    # request does not send the same tokens twice (generation is deterministic).
+    streamed: int = 0
+    released: bool = False  # tenant concurrency slot already returned
+    billed: bool = False  # usage already recorded (bill exactly once)
+    base_priority: int = -1  # priority at submit time; `priority` may rise via aging
+
+    def __post_init__(self) -> None:
+        if self.base_priority < 0:
+            self.base_priority = self.priority
 
 
 class WorkerLike(Protocol):
@@ -65,11 +76,13 @@ class WorkerLike(Protocol):
 
 
 class Scheduler:
+    TICK_S = 0.5  # max time between scheduling passes with no events
+
     def __init__(
         self,
         settings: Settings,
         metrics: Metrics,
-        get_workers: Callable[[], list[WorkerLike]],
+        get_workers: Callable[[], Sequence[WorkerLike]],
     ) -> None:
         self.settings = settings
         self.metrics = metrics
@@ -92,8 +105,9 @@ class Scheduler:
     def requeue_front(self, req: QueuedRequest) -> None:
         """Put a request back at the head of its priority queue (preemption /
         worker death). Progress is discarded -- it will recompute."""
+        # first_token_at is kept on purpose: the client already saw that token,
+        # so TTFT must be recorded once, not again after the recompute.
         req.tokens_generated = 0
-        req.first_token_at = None
         req.started_at = None
         req.prefilled = False
         self.queues[req.priority].appendleft(req)
@@ -102,6 +116,18 @@ class Scheduler:
             rr.remove(req.tenant_id)
         rr.appendleft(req.tenant_id)
         self.wakeup()
+
+    def remove(self, req: QueuedRequest) -> bool:
+        """Drop a still-queued request (client went away). Returns True if found."""
+        q = self.queues[req.priority]
+        if req not in q:
+            return False
+        q.remove(req)
+        if not any(r.tenant_id == req.tenant_id for r in q):
+            rr = self._rr[req.priority]
+            if req.tenant_id in rr:
+                rr.remove(req.tenant_id)
+        return True
 
     def total_queued(self) -> int:
         return sum(len(q) for q in self.queues.values())
@@ -121,9 +147,15 @@ class Scheduler:
             self._wakeup.clear()
             self._reap_expired()
             self._apply_fallbacks()
+            self._apply_aging()
             self._dispatch()
             self.metrics.gauges["queue_depth"] = self.total_queued()
-            await self._wakeup.wait()
+            # Time-based work (expiry, fallback, aging) must still run when no
+            # event arrives, e.g. when every worker is busy or stalled.
+            try:
+                await asyncio.wait_for(self._wakeup.wait(), timeout=self.TICK_S)
+            except TimeoutError:
+                pass
 
     # -- internals --------------------------------------------------------
     def _next_request(self, profile: str) -> QueuedRequest | None:
@@ -182,6 +214,7 @@ class Scheduler:
             w for w in self._get_workers()
             if w.alive and not w.draining and w.profile_name == profile
             and w.batch and all(r.priority > req.priority for r in w.batch)
+            and all(r.preemptions < self.settings.max_preemptions for r in w.batch)
         ]
         if not victims:
             return False
@@ -208,6 +241,31 @@ class Scheduler:
                     self.metrics.inc("fallbacks")
                     self.metrics.event(f"{r.id} fell back large->small after {now - r.enqueued_at:.1f}s wait")
 
+    def _apply_aging(self) -> None:
+        """Starvation guard: each `aging_interval_s` a request has waited moves
+        it up one priority class, so sustained priority-0 load cannot starve
+        priority-2 work forever."""
+        interval = self.settings.aging_interval_s
+        if interval <= 0:
+            return
+        now = time.monotonic()
+        for prio in (1, 2):
+            for r in list(self.queues[prio]):
+                target = max(0, r.base_priority - int((now - r.enqueued_at) / interval))
+                if target < r.priority:
+                    self._move(r, target)
+                    self.metrics.inc("requests_aged")
+
+    def _move(self, req: QueuedRequest, new_priority: int) -> None:
+        self.remove(req)
+        req.priority = new_priority
+        q = self.queues[new_priority]
+        idx = next((i for i, x in enumerate(q) if x.enqueued_at > req.enqueued_at), len(q))
+        q.insert(idx, req)  # keep each class ordered by age
+        rr = self._rr[new_priority]
+        if req.tenant_id not in rr:
+            rr.append(req.tenant_id)
+
     def _reap_expired(self) -> None:
         now = time.monotonic()
         for q in self.queues.values():
@@ -215,4 +273,10 @@ class Scheduler:
                 if (now - r.enqueued_at) > self.settings.request_timeout_s and not r.done.done():
                     q.remove(r)
                     r.done.set_exception(TimeoutError("request expired waiting in queue"))
+                    if r.stream:
+                        r.token_queue.put_nowait(None)  # unblock the SSE reader
+                    if not any(x.tenant_id == r.tenant_id for x in q):
+                        rr = self._rr[r.priority]
+                        if r.tenant_id in rr:
+                            rr.remove(r.tenant_id)
                     self.metrics.inc("requests_expired")

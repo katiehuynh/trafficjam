@@ -4,9 +4,9 @@ The app is started with fast simulated models (see conftest.py) and the
 autoscaler disabled, so worker counts only change when a test asks.
 """
 import pytest
-from conftest import fast_settings
 from fastapi.testclient import TestClient
 
+from conftest import fast_settings
 from gateway.config import Settings
 from gateway.main import create_app
 

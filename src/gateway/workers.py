@@ -15,8 +15,8 @@ from __future__ import annotations
 import asyncio
 import time
 import zlib
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Callable
 
 from .config import ModelProfile, Settings
 from .metrics import Metrics
@@ -78,6 +78,8 @@ class GPUWorker:
         self.alive = True
         self.draining = False  # scale-down: finish batch, take no new work
         self.last_busy = time.monotonic()
+        self.last_progress = self.last_busy  # last prefill/decode step (stall watchdog)
+        self.task: asyncio.Task | None = None
 
     @property
     def free_slots(self) -> int:
@@ -85,6 +87,8 @@ class GPUWorker:
 
     def assign(self, req: QueuedRequest) -> None:
         req.started_at = time.monotonic()
+        if not self.batch:
+            self.last_progress = req.started_at  # idle -> busy: restart the stall clock
         self.batch.append(req)
         self._new.set()
 
@@ -97,6 +101,10 @@ class GPUWorker:
         """Chaos: die now. In-flight requests are requeued by the pool."""
         self.alive = False
         self._new.set()
+        # A worker stuck inside an await (stalled GPU) would never notice
+        # `alive`; cancelling the task runs the `finally` below and requeues.
+        if self.task is not None and not self.task.done():
+            self.task.cancel()
 
     # -- main loop ------------------------------------------------------
     async def run(self) -> None:
@@ -112,9 +120,14 @@ class GPUWorker:
                 else:
                     await asyncio.sleep(self._tick_s())
                     self._decode_tick()
+        except Exception:  # noqa: BLE001 - a crashing worker must not become a black hole
+            self.metrics.inc("worker_crashes")
+            self.metrics.event(f"worker {self.id} crashed; requeueing its batch")
+            raise
         finally:
             # Transparent recovery: whatever was in flight goes back to the
             # scheduler head. Clients see added latency, not errors.
+            self.alive = False  # never leave a dead worker schedulable
             if self.batch:
                 self._on_death(list(self.batch))
                 self.batch.clear()
@@ -123,10 +136,11 @@ class GPUWorker:
         ms = self.profile.prefill_ms_per_token * max(r.prompt_tokens for r in reqs)
         await asyncio.sleep(ms / 1000.0)
         now = time.monotonic()
-        self.last_busy = now
+        self.last_busy = self.last_progress = now
         for r in reqs:
             r.prefilled = True
-            self.metrics.observe("queue_wait_ms", (now - r.enqueued_at) * 1000.0)
+            self.metrics.observe("queue_wait_ms", (now - r.enqueued_at) * 1000.0,
+                                 tenant=r.tenant_id, priority=r.base_priority)
 
     def _tick_s(self) -> float:
         # Batching isn't free: per-token latency grows with batch size.
@@ -134,7 +148,7 @@ class GPUWorker:
 
     def _decode_tick(self) -> None:
         now = time.monotonic()
-        self.last_busy = now
+        self.last_busy = self.last_progress = now
         finished: list[QueuedRequest] = []
         for r in self.batch:
             if r.cancelled:
@@ -144,21 +158,38 @@ class GPUWorker:
             r.tokens_generated += 1
             if r.first_token_at is None:
                 r.first_token_at = now
-                self.metrics.observe("ttft_ms", (now - r.enqueued_at) * 1000.0)
-            if r.stream and not r.token_queue.full():
+                self.metrics.observe("ttft_ms", (now - r.enqueued_at) * 1000.0,
+                                     tenant=r.tenant_id, priority=r.base_priority)
+            # After a preemption/worker death the request recomputes from token
+            # 0; only tokens the client has not seen yet go on the wire.
+            if r.stream and r.tokens_generated > r.streamed and not r.token_queue.full():
                 r.token_queue.put_nowait(tok)
+                r.streamed = r.tokens_generated
             self.metrics.inc("tokens_generated")
             if r.tokens_generated >= r.max_tokens:
                 finished.append(r)
         for r in finished:
             self.batch.remove(r)
             if r.cancelled:
+                self.bill_partial(r)
                 if not r.done.done():
                     r.done.cancel()
                 continue
             self._finish(r, now)
         if finished:
             self._on_change()
+
+    def bill_partial(self, r: QueuedRequest) -> None:
+        """Client left mid-generation: the GPU work already done is still billed
+        (once), but it does not count as a successful request."""
+        self.metrics.inc("requests_cancelled")
+        if r.billed or r.tokens_generated == 0:
+            return
+        r.billed = True
+        total = r.prompt_tokens + r.tokens_generated
+        r.tenant.prompt_tokens += r.prompt_tokens
+        r.tenant.completion_tokens += r.tokens_generated
+        r.tenant.cost_usd += total / 1000.0 * self.profile.price_per_1k_tokens
 
     def _finish(self, r: QueuedRequest, now: float) -> None:
         e2e_ms = (now - r.enqueued_at) * 1000.0
@@ -169,9 +200,11 @@ class GPUWorker:
             if i == 0 else " " + _VOCAB[(zlib.crc32(r.prompt.encode()) + i * 7) % len(_VOCAB)]
             for i in range(r.tokens_generated)
         )
-        r.tenant.record_usage(r.prompt_tokens, r.tokens_generated, self.profile.price_per_1k_tokens)
-        self.metrics.observe("e2e_ms", e2e_ms)
-        self.metrics.observe("tpot_ms", tpot_ms)
+        if not r.billed:  # bill exactly once, even after a preemption round-trip
+            r.billed = True
+            r.tenant.record_usage(r.prompt_tokens, r.tokens_generated, self.profile.price_per_1k_tokens)
+        self.metrics.observe("e2e_ms", e2e_ms, tenant=r.tenant_id, priority=r.base_priority)
+        self.metrics.observe("tpot_ms", tpot_ms, tenant=r.tenant_id, priority=r.base_priority)
         self.metrics.inc("requests_completed")
         if r.stream:
             r.token_queue.put_nowait(None)  # end-of-stream sentinel
@@ -205,6 +238,7 @@ class WorkerPool:
         )
         self._seq += 1
         w.task = asyncio.create_task(w.run(), name=f"worker-{w.id}")
+        w.task.add_done_callback(self._on_task_done)
         self.workers.append(w)
         self._sync_gauges()
         self.metrics.event(f"worker {w.id} added (batch={profile.max_batch})")
@@ -242,6 +276,11 @@ class WorkerPool:
         for w in active[count:]:
             self.remove_worker(w)
 
+    def _on_task_done(self, task: asyncio.Task) -> None:
+        if not task.cancelled() and task.exception() is not None:
+            self._sync_gauges()  # retrieved here so asyncio does not log "never retrieved"
+            self.scheduler.wakeup()
+
     def _on_worker_death(self, reqs: list[QueuedRequest]) -> None:
         for r in reqs:
             r.preemptions += 1
@@ -258,10 +297,23 @@ class WorkerPool:
         """Finish draining workers whose batches emptied."""
         while True:
             await asyncio.sleep(1.0)
-            for w in list(self.workers):
-                if w.draining and not w.batch and w.alive:
-                    w.kill()
-                    self.workers.remove(w)
-                    self._sync_gauges()
-                    self.metrics.event(f"worker {w.id} scaled down")
-                    self.scheduler.wakeup()
+            self.reap_once()
+
+    def reap_once(self) -> None:
+        now = time.monotonic()
+        for w in list(self.workers):
+            if w.alive and w.batch and now - w.last_progress > self.settings.worker_stall_timeout_s:
+                self.metrics.inc("worker_stalls")
+                self.metrics.event(f"worker {w.id} stalled {now - w.last_progress:.0f}s; killing and requeueing")
+                w.kill()
+        for w in list(self.workers):
+            if not w.alive and not w.batch:
+                self.workers.remove(w)  # dead workers must not accumulate forever
+                self._sync_gauges()
+        for w in list(self.workers):
+            if w.draining and not w.batch and w.alive:
+                w.kill()
+                self.workers.remove(w)
+                self._sync_gauges()
+                self.metrics.event(f"worker {w.id} scaled down")
+                self.scheduler.wakeup()
