@@ -23,19 +23,66 @@ def percentile(sorted_vals: list[float], p: float) -> float:
     return sorted_vals[f] + (sorted_vals[c] - sorted_vals[f]) * (k - f)
 
 
+# Histogram bucket upper bounds (ms), tuned per signal. Prometheus computes
+# quantiles from these with histogram_quantile(), and they aggregate across
+# replicas (unlike pre-computed p99 gauges).
+BUCKETS_MS: dict[str, tuple[float, ...]] = {
+    # first token: tens of ms (small model, idle) up to multi-second queueing
+    "ttft_ms": (10, 25, 50, 100, 250, 500, 1000, 2000, 4000, 8000, 16000),
+    # inter-token latency: single-digit to hundreds of ms
+    "tpot_ms": (5, 10, 15, 25, 35, 50, 75, 100, 200, 500),
+    # whole generation: sub-second to the 120s request timeout
+    "e2e_ms": (100, 250, 500, 1000, 2500, 5000, 10000, 20000, 30000, 60000, 120000),
+    "queue_wait_ms": (1, 5, 10, 50, 100, 500, 1000, 2000, 5000, 10000, 30000),
+}
+DEFAULT_BUCKETS_MS = BUCKETS_MS["e2e_ms"]
+# Only these labels may appear on a metric. Every value comes from a bounded set
+# (tenant ids from the registry, priority 0-2). Request ids, prompts, API keys
+# and other unbounded strings must never be labels.
+ALLOWED_LABELS = frozenset({"tenant", "priority"})
+
+
+class _Histogram:
+    def __init__(self, bounds: tuple[float, ...]) -> None:
+        self.bounds = bounds
+        self.counts = [0] * (len(bounds) + 1)  # last slot = +Inf
+        self.sum = 0.0
+
+    def add(self, v: float) -> None:
+        self.sum += v
+        for i, b in enumerate(self.bounds):
+            if v <= b:
+                self.counts[i] += 1
+                return
+        self.counts[-1] += 1
+
+
+def _esc(v: object) -> str:
+    return str(v).replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+
+
 class Metrics:
     def __init__(self) -> None:
         self._bufs: dict[str, deque[float]] = defaultdict(lambda: deque(maxlen=5000))
+        self._hists: dict[tuple[str, tuple[tuple[str, str], ...]], _Histogram] = {}
         self.counters: Counter[str] = Counter()
         self.events: deque[str] = deque(maxlen=60)
         self.history: deque[dict] = deque(maxlen=240)  # ~4 min at 1s cadence
         self._started = time.time()
         # externally-updated gauges
-        self.gauges: dict[str, float] = {"queue_depth": 0, "workers_large": 0, "workers_small": 0}
+        self.gauges: dict[str, float] = {"queue_depth": 0.0, "workers_large": 0.0, "workers_small": 0.0}
 
     # -- observations -----------------------------------------------------
-    def observe(self, name: str, value_ms: float) -> None:
+    def observe(self, name: str, value_ms: float, **labels: object) -> None:
+        bad = set(labels) - ALLOWED_LABELS
+        if bad:
+            raise ValueError(f"label(s) {sorted(bad)} not allowed (unbounded cardinality risk)")
         self._bufs[name].append(value_ms)
+        key = (name, tuple(sorted((k, str(v)) for k, v in labels.items())))
+        h = self._hists.get(key)
+        if h is None:
+            h = self._hists[key] = _Histogram(BUCKETS_MS.get(name, DEFAULT_BUCKETS_MS))
+        h.add(value_ms)
 
     def inc(self, name: str, n: int = 1) -> None:
         self.counters[name] += n
@@ -77,18 +124,38 @@ class Metrics:
         }
 
     def prometheus(self) -> str:
-        lines = []
+        lines: list[str] = []
+        # True histograms (cumulative buckets, monotonic _sum/_count).
+        for name in sorted({k[0] for k in self._hists}):
+            lines.append(f"# TYPE gw_{name} histogram")
+            for (hname, labels), h in sorted(self._hists.items()):
+                if hname != name:
+                    continue
+                base = ",".join(f'{k}="{_esc(v)}"' for k, v in labels)
+                cum = 0
+                for bound, c in zip((*h.bounds, float("inf")), h.counts, strict=True):
+                    cum += c
+                    le = "+Inf" if bound == float("inf") else f"{bound:g}"
+                    lines.append(f'gw_{name}_bucket{{{base + "," if base else ""}le="{le}"}} {cum}')
+                suffix = f"{{{base}}}" if base else ""
+                lines.append(f"gw_{name}_sum{suffix} {h.sum:.3f}")
+                lines.append(f"gw_{name}_count{suffix} {cum}")
+        # Rolling-window percentiles for dashboards that cannot run PromQL.
+        # They are gauges over the last <=5000 samples and cannot be aggregated.
         for name, buf in self._bufs.items():
             vals = sorted(buf)
             if not vals:
                 continue
-            lines.append(f'gw_{name}_p50 {percentile(vals, 50):.3f}')
-            lines.append(f'gw_{name}_p99 {percentile(vals, 99):.3f}')
-            lines.append(f'gw_{name}_count {len(vals)}')
-        for name, val in self.counters.items():
-            lines.append(f'gw_{name} {val}')
-        for name, val in self.gauges.items():
-            lines.append(f'gw_{name} {val}')
+            lines.append(f"# TYPE gw_{name}_p50 gauge")
+            lines.append(f"gw_{name}_p50 {percentile(vals, 50):.3f}")
+            lines.append(f"# TYPE gw_{name}_p99 gauge")
+            lines.append(f"gw_{name}_p99 {percentile(vals, 99):.3f}")
+        for name, val in sorted(self.counters.items()):
+            lines.append(f"# TYPE gw_{name} counter")
+            lines.append(f"gw_{name} {val}")
+        for name, gval in sorted(self.gauges.items()):
+            lines.append(f"# TYPE gw_{name} gauge")
+            lines.append(f"gw_{name} {gval}")
         return "\n".join(lines) + "\n"
 
     async def history_loop(self) -> None:
