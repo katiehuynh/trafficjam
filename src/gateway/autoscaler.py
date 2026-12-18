@@ -23,7 +23,10 @@ class Autoscaler:
         self.scheduler = scheduler
         self.pool = pool
         self.metrics = metrics
-        self._last_scale: dict[str, float] = {"large": 0.0, "small": 0.0}
+        # -inf = "never scaled". Not 0.0: time.monotonic() counts from boot, so
+        # on a freshly booted machine (e.g. a CI runner) 0.0 looks like "just
+        # scaled" and the first cooldown window would block all scaling.
+        self._last_scale: dict[str, float] = {"large": float("-inf"), "small": float("-inf")}
         self.enabled = True
 
     async def run(self) -> None:
