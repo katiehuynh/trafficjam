@@ -37,9 +37,9 @@ BUCKETS_MS: dict[str, tuple[float, ...]] = {
 }
 DEFAULT_BUCKETS_MS = BUCKETS_MS["e2e_ms"]
 # Only these labels may appear on a metric. Every value comes from a bounded set
-# (tenant ids from the registry, priority 0-2). Request ids, prompts, API keys
-# and other unbounded strings must never be labels.
-ALLOWED_LABELS = frozenset({"tenant", "priority"})
+# (tenant ids from the registry, priority 0-2, HTTP status codes). Request ids,
+# prompts, API keys and other unbounded strings must never be labels.
+ALLOWED_LABELS = frozenset({"tenant", "priority", "status"})
 
 
 class _Histogram:
@@ -66,6 +66,7 @@ class Metrics:
         self._bufs: dict[str, deque[float]] = defaultdict(lambda: deque(maxlen=5000))
         self._hists: dict[tuple[str, tuple[tuple[str, str], ...]], _Histogram] = {}
         self.counters: Counter[str] = Counter()
+        self.labeled_counters: Counter[tuple[str, tuple[tuple[str, str], ...]]] = Counter()
         self.events: deque[str] = deque(maxlen=60)
         self.history: deque[dict] = deque(maxlen=240)  # ~4 min at 1s cadence
         self._started = time.time()
@@ -86,6 +87,13 @@ class Metrics:
 
     def inc(self, name: str, n: int = 1) -> None:
         self.counters[name] += n
+
+    def inc_labeled(self, name: str, n: int = 1, **labels: object) -> None:
+        """Counter with bounded labels, e.g. requests_total{tenant, status}."""
+        bad = set(labels) - ALLOWED_LABELS
+        if bad:
+            raise ValueError(f"label(s) {sorted(bad)} not allowed (unbounded cardinality risk)")
+        self.labeled_counters[(name, tuple(sorted((k, str(v)) for k, v in labels.items())))] += n
 
     def event(self, msg: str) -> None:
         ts = time.strftime("%H:%M:%S")
@@ -153,6 +161,12 @@ class Metrics:
         for name, val in sorted(self.counters.items()):
             lines.append(f"# TYPE gw_{name} counter")
             lines.append(f"gw_{name} {val}")
+        for name in sorted({k[0] for k in self.labeled_counters}):
+            lines.append(f"# TYPE gw_{name} counter")
+            for (cname, labels), val in sorted(self.labeled_counters.items()):
+                if cname == name:
+                    base = ",".join(f'{k}="{_esc(v)}"' for k, v in labels)
+                    lines.append(f"gw_{name}{{{base}}} {val}")
         for name, gval in sorted(self.gauges.items()):
             lines.append(f"# TYPE gw_{name} gauge")
             lines.append(f"gw_{name} {gval}")
