@@ -60,12 +60,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def generate(req: GenerateRequest, request: Request,
                        x_api_key: str | None = Header(default=None, alias="X-API-Key")):
         tenant = require_tenant(x_api_key)
+
+        def outcome(status: int) -> None:  # gw_requests_total{tenant, status}
+            service.metrics.inc_labeled("requests_total", tenant=tenant.id, status=status)
+
         try:
             qreq = await service.submit(tenant, req)
         except (RateLimited, ConcurrencyExceeded, QueueFull) as e:
+            outcome(e.status_code)
             raise HTTPException(status_code=e.status_code, detail=e.detail,
                                 headers={"Retry-After": "2"}) from None
         if req.stream:
+            outcome(200)  # headers go out now; later failures arrive as SSE error events
             # The background task runs even if the generator never started
             # (client vanished before the first byte); release() is idempotent.
             return StreamingResponse(
@@ -79,14 +85,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             # slot and bill partial work, then let the cancellation propagate.
             # Swallowing it would leave the request generating for nobody.
             service.cancel(qreq)
+            outcome(499)  # client closed request (nginx convention)
             raise
         except TimeoutError as e:  # gateway timeout, or expired while queued
             service.cancel(qreq)
+            outcome(504)
             raise HTTPException(status_code=504, detail=str(e) or "request timed out") from None
         except Exception as e:  # noqa: BLE001 - translate worker failures to 502
+            outcome(502)
             raise HTTPException(status_code=502, detail=f"inference failed: {e}") from e
         finally:
             service.release(qreq)
+        outcome(200)
         return _to_response(result)
 
     # -- ops ------------------------------------------------------------
@@ -152,6 +162,7 @@ async def _stream_tokens(service: GatewayService, qreq):
     """SSE token stream. On client disconnect we cancel the request so the
     GPU doesn't keep burning tokens nobody reads."""
     waiter = asyncio.ensure_future(_await_done(service, qreq))
+    getter: asyncio.Future | None = None
     try:
         while True:
             # Wait for a token OR for the request to fail/expire, so an error
@@ -184,9 +195,13 @@ async def _stream_tokens(service: GatewayService, qreq):
         yield "data: [DONE]\n\n"
     except (asyncio.CancelledError, GeneratorExit):
         service.cancel(qreq)
-        waiter.cancel()
         raise
     finally:
+        # A disconnect can land while we wait on the queue: cancel both helper
+        # tasks, or the getter would block on the token queue forever (leak).
+        for task in (getter, waiter):
+            if task is not None and not task.done():
+                task.cancel()
         service.release(qreq)
 
 
