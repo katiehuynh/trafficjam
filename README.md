@@ -61,6 +61,24 @@ changes to the rest of the code.
  and a reaper that removes workers after they finish draining.
 ```
 
+```mermaid
+flowchart LR
+    C[Client] -->|POST /v1/generate| API[FastAPI<br/>auth + validation]
+    API --> ADM{Admission<br/>rate limit, concurrency,<br/>queue capacity}
+    ADM -->|429 + Retry-After| C
+    ADM --> Q[(Priority queues<br/>P0 / P1 / P2<br/>tenant round-robin + aging)]
+    Q --> S[Scheduler loop]
+    S -->|assign| W1[GPU worker large-0]
+    S -->|assign| W2[GPU worker small-0]
+    S -.->|preempt lower-priority batch| W1
+    W1 -->|tokens / SSE| C
+    W2 -->|tokens / SSE| C
+    AS[Autoscaler] -.->|add / drain| W1
+    Q -.->|oldest wait| AS
+    W1 -.->|stall or crash: requeue| Q
+    API --> M[/metrics<br/>Prometheus histograms/]
+```
+
 ## Glossary
 
 | Term | Meaning |
@@ -81,6 +99,18 @@ changes to the rest of the code.
 | **Load shedding** | Rejecting new work with `429` when the queue is full, so that latency stays bounded. |
 
 ## Quickstart
+
+**With Docker** (nothing else to install):
+
+```bash
+docker compose up --build
+# open http://localhost:7860/dashboard
+```
+
+The image is multi-stage, runs as a non-root user, has a healthcheck, and shuts
+down gracefully on `SIGTERM` (in-flight requests and streams finish first).
+
+**Without Docker:**
 
 ```bash
 python3 -m venv .venv && source .venv/bin/activate
@@ -104,8 +134,29 @@ The reply is placeholder text (no real model runs), plus timing details:
  "completion_tokens":24,"ttft_ms":72.4,"e2e_ms":905.1,"preemptions":0,"fell_back":false}
 ```
 
-Add `"stream": true` (and `curl -N`) to receive tokens one at a time as
-Server-Sent Events, ending with `data: [DONE]`.
+Add `"stream": true` and `curl -N` to receive tokens one at a time as
+Server-Sent Events, ending with `data: [DONE]`:
+
+```bash
+curl -N -X POST localhost:8000/v1/generate \
+  -H "X-API-Key: sk-acme-enterprise-001" -H "Content-Type: application/json" \
+  -d '{"prompt":"Explain caching in one sentence.","max_tokens":8,"stream":true}'
+```
+```
+data: {"id": "9f2c1a7e04b1", "token": "time"}
+
+data: {"id": "9f2c1a7e04b1", "token": " also"}
+
+…
+data: [DONE]
+```
+
+If a request is preempted or its worker dies mid-stream, it is recomputed and
+the stream **continues where it left off**: the client never sees a token twice.
+If the client disconnects, the request is cancelled and its GPU slot is freed
+immediately. Tokens already generated are billed once; it does not count as a
+successful request. If a request fails before finishing, the stream ends with
+`data: {"error": "..."}` instead of `[DONE]`.
 
 ### Demo tenants
 
@@ -196,11 +247,67 @@ python scripts/load_gen.py --duration 60 --chaos-at 30
 curl -X POST localhost:8000/admin/chaos/kill -H "$ADMIN" -H "Content-Type: application/json" -d '{"count":1}'
 ```
 
+## Benchmark
+
+`scripts/load_gen.py` sends a seeded mix of tenants, models, priorities, and
+streaming/non-streaming requests, then prints latency percentiles and server
+counters. Same seed, same traffic mix, so runs are comparable.
+
+```bash
+uvicorn gateway.main:app --port 8000 &
+python scripts/load_gen.py --duration 60 --rps 6 --concurrency 6 --seed 1 --json bench.json
+```
+
+One local run (20 s, laptop, simulated GPUs, so these numbers describe the
+scheduler and not any real model):
+
+| Completed | 429s (free-tier quota) | TTFT p50 / p99 | E2E p50 / p99 |
+|---|---|---|---|
+| 102 | 12 | 27 ms / 94 ms | 709 ms / 2.3 s |
+
+Add `--chaos-at 30` (with `GATEWAY_ADMIN_API_KEY` set) to kill a worker mid-run
+and watch the dashboard recover. Pre-computed percentiles hide the effect of
+priorities, so the noisy-neighbor guarantee is asserted in
+`tests/test_load_and_quota.py`: VIP p99 TTFT stays inside its SLO while a batch
+tenant floods the only worker.
+
+## Observability
+
+`GET /metrics` serves Prometheus text format:
+
+- **Histograms** `gw_ttft_ms`, `gw_tpot_ms`, `gw_e2e_ms`, `gw_queue_wait_ms`,
+  labelled by `tenant` and `priority` only. Bucket bounds are tuned per signal:
+  TTFT from 10 ms to 16 s (the 4 s SLO is a bucket edge), TPOT 5-500 ms, E2E up
+  to the 120 s timeout. Use `histogram_quantile(0.99, sum by (le) (rate(gw_ttft_ms_bucket[5m])))`.
+- **Cardinality is bounded by design.** `observe()` rejects any label other than
+  `tenant` (from the registry) and `priority` (0-2); request ids, prompts, and
+  keys can never become labels.
+- **Counters and gauges** for admission (`rate_limited`, `requests_shed`),
+  scheduling (`preemptions`, `fallbacks`, `requests_aged`), and failures
+  (`worker_crashes`, `worker_stalls`, `requests_cancelled`, `requests_expired`).
+- `gw_*_p50` / `gw_*_p99` gauges over the last 5000 samples remain for the
+  dashboard. They cannot be aggregated across replicas; alert on the histograms.
+
+## Reliability behavior
+
+| Situation | What happens |
+|---|---|
+| Higher-priority request arrives | May evict a batch holding only lower-priority work. A request can be evicted at most `max_preemptions` (3) times. |
+| Low-priority request waits a long time | Every `aging_interval_s` (30 s) of waiting promotes it one class, so it cannot starve. |
+| Client disconnects (JSON or SSE) | Slot freed at once, concurrency released, partial tokens billed once. |
+| Worker crashes | Its batch is requeued at the head; the worker is marked dead and removed. |
+| Worker stalls (no progress for `worker_stall_timeout_s`) | Watchdog kills it and requeues its batch. |
+| Request waits past `request_timeout_s` | 504; streams receive an error event instead of hanging. |
+| Rate-limit or concurrency rejection | Quota taken for the request is refunded, so rejected requests cost nothing. |
+| `SIGTERM` | New work is refused, in-flight requests finish (up to `shutdown_drain_s`), then workers stop. |
+
 ## Running the tests
 
 ```bash
 pip install -e ".[dev]"
-pytest -q          # about 80 tests, about 2 seconds, no GPU or server needed
+pytest -q          # about 110 tests, about 6 seconds, no GPU or server needed
+pytest -q --cov    # with coverage (CI enforces a floor of 85%)
+ruff check src tests scripts && mypy   # lint and type check, both run in CI
 ```
 
 | File | What it checks |
@@ -211,15 +318,14 @@ pytest -q          # about 80 tests, about 2 seconds, no GPU or server needed
 | `tests/test_autoscaler.py` | Scale up on long waits, scale down when idle, min/max limits, cooldown |
 | `tests/test_service.py` | Admission control (rate limit, concurrency, queue full) and end-to-end preemption and chaos recovery |
 | `tests/test_metrics.py` | Percentile math, SLO pass/fail, Prometheus output |
+| `tests/test_resilience.py` | Preemption round-trip (no duplicate or dropped tokens, billed once), client disconnects, worker crash and stall recovery, scale-from-zero and anti-flapping, starvation/aging, graceful shutdown |
+| `tests/test_load_and_quota.py` | Noisy-neighbor p99 TTFT SLO, tenant fairness, concurrent RPM/TPM boundaries, quota refunds |
+| `tests/test_observability.py` | Bounded label cardinality, histogram invariants, bucket design vs. SLOs |
 | `tests/test_api.py` | Every HTTP route: auth, validation, streaming, 429s, admin endpoints |
 
 `tests/conftest.py` holds shared helpers: `make_request`, a `StubWorker`
 for scheduler tests, and `fast_settings()`, whose simulated models take about
 1ms per token so tests that use real workers stay fast.
-
-One test is marked `xfail`: it records a known bug. A streaming request
-that is requeued (after preemption or worker death) restarts from the
-first token, so the client receives tokens it already got a second time.
 
 ## Free hosted demo (Hugging Face Spaces)
 
@@ -267,11 +373,12 @@ runnable examples of each scheduling rule.
 - Workers are simulated; a real backend would be vLLM or TensorRT-LLM behind the same seam.
 - Single process: scheduler state would need to move to shared storage (e.g. Redis Streams) to run several gateway replicas.
 - Auth uses static demo API keys; production would need JWT/OIDC and key rotation.
-- Metrics use in-memory ring buffers; production would use real histograms (Prometheus client).
-- Streaming requests can send duplicate tokens after preemption or worker death (see the `xfail` test).
+- Preemption discards KV-cache progress and recomputes from scratch (as vLLM's recompute mode does); swapping KV state to host memory is not modelled.
+- Rate-limit quota is charged on the *estimated* token count (`prompt/4 + max_tokens`) and not trued-up to actual usage afterwards.
+- A request that deterministically crashes workers would be retried on each one; there is no per-request retry cap or poison-pill quarantine yet.
 - The availability SLO target shown in `/api/stats` is fixed at 0.999; `Settings.slo_availability` is not read yet.
 - Not yet built: request hedging, KV-cache-aware routing, prefix caching.
 
 ## Tech
 
-Python 3.11+, FastAPI, asyncio, Pydantic, pytest, Docker. No GPU required.
+Python 3.11+, FastAPI, asyncio, Pydantic, pytest + pytest-asyncio, ruff, mypy, Docker. No GPU required.
