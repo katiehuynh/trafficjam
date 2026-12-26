@@ -208,6 +208,36 @@ Error codes: `401` bad or missing key · `422` invalid body · `429` rate
 limited, at the concurrency cap, or queue full (with `Retry-After: 2`) ·
 `504` timed out · `502` worker failure.
 
+## Use it from Claude (MCP server)
+
+`src/gateway/mcp_server.py` is a [Model Context Protocol](https://modelcontextprotocol.io)
+server, so an AI assistant can operate the gateway. It calls the same HTTP API
+as everyone else, so rate limits, quotas, and admin auth still apply.
+
+| Tool | What it does | Key needed |
+|---|---|---|
+| `send_prompt` | Send a prompt; returns the reply, token counts, and latency | tenant |
+| `check_health` | Status, queue depth, live workers | none |
+| `get_performance` | p50/p99 latency, SLO status, queue and worker counts | none |
+| `get_usage` | Tokens and cost per tenant | admin |
+| `scale_workers` | Set the worker count for a model | admin |
+| `set_autoscaling` | Turn the autoscaler on or off | admin |
+
+```bash
+pip install -e ".[mcp]"
+export GATEWAY_ADMIN_API_KEY="pick-any-private-string"
+uvicorn gateway.main:app --port 8000        # leave running
+
+# in a second terminal, from the repo, with the same venv and admin key:
+claude mcp add trafficjam \
+  -e GATEWAY_API_KEY=sk-acme-enterprise-001 \
+  -e GATEWAY_ADMIN_API_KEY="$GATEWAY_ADMIN_API_KEY" \
+  -- "$(which python)" -m gateway.mcp_server
+```
+
+Then ask Claude: "Turn off autoscaling, scale the small model to 3 workers,
+send a prompt, and tell me if every SLO is met."
+
 ## Demo scenarios
 
 Each scenario assumes the server is running and `$ADMIN` is set as shown above.
@@ -305,7 +335,7 @@ tenant floods the only worker.
 
 ```bash
 pip install -e ".[dev]"
-pytest -q          # about 110 tests, about 6 seconds, no GPU or server needed
+pytest -q          # about 130 tests, under 20 seconds, no GPU or server needed
 pytest -q --cov    # with coverage (CI enforces a floor of 85%)
 ruff check src tests scripts && mypy   # lint and type check, both run in CI
 ```
@@ -322,6 +352,7 @@ ruff check src tests scripts && mypy   # lint and type check, both run in CI
 | `tests/test_load_and_quota.py` | Noisy-neighbor p99 TTFT SLO, tenant fairness, concurrent RPM/TPM boundaries, quota refunds |
 | `tests/test_observability.py` | Bounded label cardinality, histogram invariants, bucket design vs. SLOs |
 | `tests/test_api.py` | Every HTTP route: auth, validation, streaming, 429s, admin endpoints |
+| `tests/test_mcp_server.py` | Every MCP tool against the real app: results, admin auth, bad arguments, unreachable gateway |
 
 `tests/conftest.py` holds shared helpers: `make_request`, a `StubWorker`
 for scheduler tests, and `fast_settings()`, whose simulated models take about
@@ -349,6 +380,7 @@ src/gateway/
   tenants.py     # API keys, token-bucket quotas, usage ledger
   metrics.py     # latency percentiles, SLOs, Prometheus, history
   dashboard.py   # single-file live dashboard
+  mcp_server.py  # MCP tools over the HTTP API, for AI assistants
 scripts/load_gen.py  # mixed-tenant load generator with chaos mode
 docs/ARCHITECTURE.md # deeper design notes
 ```

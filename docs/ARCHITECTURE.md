@@ -84,3 +84,28 @@ p50/p99; counters for shed, rate-limited, preemptions, fallbacks,
 worker kills; per-second history for charts. SLOs: TTFT p99, E2E p99,
 availability = 1 - shed_rate. Exposed as Prometheus text (`/metrics`),
 JSON (`/api/stats`), and the live dashboard (`/dashboard`).
+
+## MCP server
+
+`mcp_server.py` lets an AI assistant operate the gateway through the Model
+Context Protocol (MCP). It is a separate process and a plain HTTP client:
+
+```
+assistant --stdin/stdout (MCP)--> mcp_server.py --HTTP--> gateway API
+```
+
+- **One tool, one HTTP call.** Six tools map to existing endpoints:
+  `send_prompt` (`/v1/generate`), `check_health` (`/health`),
+  `get_performance` (`/api/stats`), `get_usage` (`/admin/billing`),
+  `scale_workers` (`/admin/scale`), `set_autoscaling` (`/admin/autoscale`).
+- **No rules of its own.** Rate limits, quotas, and admin auth are enforced by
+  the gateway, so the assistant can do nothing that a person holding the same
+  keys could not do. Arguments are also range-checked before a call is sent.
+- **Keys come from the environment**, never from tool arguments, so they do not
+  need to pass through the conversation.
+- **Failures are tool errors with readable text** (such as `gateway returned
+  429: ...`), so the assistant can explain the problem or change its approach.
+- **`set_autoscaling` exists because of `scale_workers`**: the autoscaler may
+  change a manual worker count unless it is turned off first.
+- The HTTP timeout (140s) sits just above the gateway's own limit (130s), so a
+  slow request surfaces as the gateway's 504 instead of a client timeout.
