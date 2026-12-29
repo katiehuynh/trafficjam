@@ -109,3 +109,20 @@ assistant --stdin/stdout (MCP)--> mcp_server.py --HTTP--> gateway API
   change a manual worker count unless it is turned off first.
 - The HTTP timeout (140s) sits just above the gateway's own limit (130s), so a
   slow request surfaces as the gateway's 504 instead of a client timeout.
+
+## Claude Code agent
+
+`.claude/agents/gateway-ops.md` defines a read-only operations agent, and
+`.mcp.json` tells Claude Code how to start the MCP server for it:
+
+```
+question --> Claude Code (gateway-ops agent) --stdio (MCP)--> mcp_server.py --HTTP--> gateway API
+```
+
+- **Claude Code runs the agent loop**; the repository supplies the instructions,
+  the tool list, and the tools.
+- **Least privilege**: the agent is given only the three read-only tools, so it
+  can recommend a change but not make one. A test keeps that list in step with
+  the MCP server.
+- **Evidence first**: its instructions require a number from a tool result
+  behind each claim, and a warning when there has been too little traffic.

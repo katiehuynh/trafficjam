@@ -238,6 +238,25 @@ claude mcp add trafficjam \
 Then ask Claude: "Turn off autoscaling, scale the small model to 3 workers,
 send a prompt, and tell me if every SLO is met."
 
+### The `gateway-ops` agent
+
+The repository includes a Claude Code agent, `.claude/agents/gateway-ops.md`,
+that diagnoses the gateway. `.mcp.json` connects it to the MCP server, so there
+is no `claude mcp add` step. With the gateway running on port 8000:
+
+```bash
+pip install -e ".[mcp]"                     # in .venv
+export GATEWAY_ADMIN_API_KEY="..."          # the same value the gateway is running with
+claude                                      # approve the trafficjam server when asked
+```
+
+Then ask: "Use the gateway-ops agent: is every SLO being met, and which tenant
+costs the most?"
+
+It is **read-only**: Claude Code gives it only `check_health`, `get_performance`,
+and `get_usage`. Asked to scale workers, it recommends a value and leaves the
+change to you. It runs on your own Claude Code login.
+
 ## Demo scenarios
 
 Each scenario assumes the server is running and `$ADMIN` is set as shown above.
@@ -353,6 +372,7 @@ ruff check src tests scripts && mypy   # lint and type check, both run in CI
 | `tests/test_observability.py` | Bounded label cardinality, histogram invariants, bucket design vs. SLOs |
 | `tests/test_api.py` | Every HTTP route: auth, validation, streaming, 429s, admin endpoints |
 | `tests/test_mcp_server.py` | Every MCP tool against the real app: results, admin auth, bad arguments, unreachable gateway |
+| `tests/test_gateway_ops_agent.py` | The Claude Code agent may use exactly the read-only MCP tools |
 
 `tests/conftest.py` holds shared helpers: `make_request`, a `StubWorker`
 for scheduler tests, and `fast_settings()`, whose simulated models take about
@@ -381,6 +401,8 @@ src/gateway/
   metrics.py     # latency percentiles, SLOs, Prometheus, history
   dashboard.py   # single-file live dashboard
   mcp_server.py  # MCP tools over the HTTP API, for AI assistants
+.mcp.json            # connects Claude Code to the MCP server
+.claude/agents/gateway-ops.md  # read-only operations agent for Claude Code
 scripts/load_gen.py  # mixed-tenant load generator with chaos mode
 docs/ARCHITECTURE.md # deeper design notes
 ```
